@@ -1,0 +1,148 @@
+<?php
+/*
+ * SQL INJECTION DEMO 
+ * ---------------------------------------------------------------
+ * WARNING: This page is deliberately vulnerable. Run it only on a
+ * local/test machine (e.g. XAMPP/WAMP/Docker) with throwaway data.
+ * Never deploy it on a public server.
+ *
+ * ---------- ONE-TIME DATABASE SETUP (run in MySQL) ----------
+ *   CREATE DATABASE shop_demo;
+ *   USE shop_demo;
+ *   CREATE TABLE products (
+ *       id INT AUTO_INCREMENT PRIMARY KEY,
+ *       name VARCHAR(100) NOT NULL,
+ *       price DECIMAL(8,2) NOT NULL,
+ *       is_public TINYINT(1) NOT NULL DEFAULT 1,   -- 0 = hidden/internal item
+ *       secret_note VARCHAR(200)                   -- internal-only column
+ *   );
+ *   INSERT INTO products (name, price, is_public, secret_note) VALUES
+ *     ('Laptop',    55000.00, 1, 'supplier: ACME'),
+ *     ('Mouse',       499.00, 1, 'supplier: ACME'),
+ *     ('Keyboard',   1299.00, 1, 'supplier: Globex'),
+ *     ('Prototype X', 99999.00, 0, 'UNRELEASED - internal only');
+ *
+ * ---------- HOW TO USE THE DEMO ----------
+ *   1. Normal input:      Laptop
+ *        -> Query:  SELECT ... WHERE name = 'Laptop' AND is_public = 1
+ *        -> Returns only the Laptop row. Works as intended.
+ *
+ *   2. Sample attack string (type it into the box):   ' OR '1'='1' -- 
+ *        (note the single space after the two dashes)
+ *        -> Query becomes:
+ *           SELECT ... WHERE name = '' OR '1'='1' -- ' AND is_public = 1
+ *        -> '1'='1' is always true, and "-- " comments out the rest of
+ *           the line, so the "is_public = 1" check is thrown away.
+ *        -> RESULT: every row is returned, including the hidden
+ *           "Prototype X" product and its secret_note.
+ *
+ *   WHY IT HAPPENS: the user's text is concatenated straight into the
+ *   SQL string, so the database cannot tell the programmer's SQL from
+ *   the user's data. Input crosses from "data" into "code".
+ *
+ *   3. Switch the dropdown/URL to "Secure mode" (?mode=secure) and try
+ *      the same attack string: it is now treated as a literal product
+ *      name, matches nothing, and returns "No product found".
+ *
+ * ---------- HOW TO PREVENT IT ----------
+ *   - Use prepared statements / parameterized queries (shown below).
+ *   - Validate input (length, allowed characters) as defense in depth.
+ *   - Give the DB account least privilege (SELECT only for this page).
+ *   - Never show raw SQL errors to users; log them server-side.
+ *   - Use an ORM/query builder that parameterizes by default.
+ *   - (Buffer overflows are not a concern in PHP itself, since it is
+ *     memory-managed, but they matter in C/C++; the shared lesson is
+ *     "never trust input length or content".)
+ */
+
+// ---------- 1. Connect to MySQL ----------
+$host = "localhost";
+$user = "root";          // use a least-privilege account in real apps
+$pass = "";
+$db   = "shop_demo";
+
+mysqli_report(MYSQLI_REPORT_OFF);          // we handle errors ourselves
+$conn = new mysqli($host, $user, $pass, $db);
+if ($conn->connect_error) {
+    die("Database connection failed.");    // don't leak details
+}
+
+$mode   = (isset($_GET['mode']) && $_GET['mode'] === 'secure') ? 'secure' : 'vulnerable';
+$search = $_GET['product'] ?? '';
+$rows   = [];
+$sqlShown = '';
+$error  = '';
+
+if ($search !== '') {
+    if ($mode === 'vulnerable') {
+        // ---------- 2. VULNERABLE: string concatenation ----------
+        // The input is pasted directly into the SQL text.
+        $sql = "SELECT id, name, price, secret_note FROM products "
+             . "WHERE name = '" . $search . "' AND is_public = 1";
+        $sqlShown = $sql;   // shown on the page so students can see the injection
+
+        $result = $conn->query($sql);
+        if ($result === false) {
+            // For teaching only: real apps must NOT display this.
+            $error = "SQL error: " . $conn->error;
+        } else {
+            while ($r = $result->fetch_assoc()) { $rows[] = $r; }
+        }
+    } else {
+        // ---------- 3. SECURE: prepared statement ----------
+        // The SQL structure is sent first; the value is sent separately
+        // and is ALWAYS treated as data, never as SQL.
+        $sqlShown = "SELECT id, name, price FROM products WHERE name = ? AND is_public = 1";
+        $stmt = $conn->prepare($sqlShown);
+        $stmt->bind_param("s", $search);
+        $stmt->execute();
+        $result = $stmt->get_result();
+        while ($r = $result->fetch_assoc()) { $rows[] = $r; }
+        $stmt->close();
+    }
+}
+
+// helper to safely print values in HTML (prevents XSS)
+function h($s) { return htmlspecialchars((string)$s, ENT_QUOTES, 'UTF-8'); }
+?>
+<!DOCTYPE html>
+<html>
+<head><meta charset="utf-8"><title>SQL Injection Demo</title></head>
+<body>
+<h2>Product Search (mode: <?= h($mode) ?>)</h2>
+
+<!-- 4. HTML form accepting the product name -->
+<form method="get">
+    <input type="text" name="product" size="40" value="<?= h($search) ?>" placeholder="Enter product name">
+    <select name="mode">
+        <option value="vulnerable" <?= $mode === 'vulnerable' ? 'selected' : '' ?>>Vulnerable mode</option>
+        <option value="secure"     <?= $mode === 'secure'     ? 'selected' : '' ?>>Secure mode</option>
+    </select>
+    <button type="submit">Search</button>
+</form>
+
+<?php if ($search !== ''): ?>
+    <p><b>Query executed:</b> <code><?= h($sqlShown) ?></code></p>
+    <?php if ($error): ?>
+        <p style="color:red"><?= h($error) ?></p>
+    <?php elseif (count($rows) === 0): ?>
+        <p>No product found.</p>
+    <?php else: ?>
+        <table border="1" cellpadding="6">
+            <tr><th>ID</th><th>Name</th><th>Price</th><?php if ($mode === 'vulnerable') echo '<th>Secret note</th>'; ?></tr>
+            <?php foreach ($rows as $r): ?>
+                <tr>
+                    <td><?= h($r['id']) ?></td>
+                    <td><?= h($r['name']) ?></td>
+                    <td><?= h($r['price']) ?></td>
+                    <?php if ($mode === 'vulnerable'): ?><td><?= h($r['secret_note']) ?></td><?php endif; ?>
+                </tr>
+            <?php endforeach; ?>
+        </table>
+    <?php endif; ?>
+<?php endif; ?>
+
+<p><small>Try in vulnerable mode: <code>' OR '1'='1' -- </code> (with a trailing space)</small></p>
+</body>
+</html>
+<?php $conn->close(); ?>
